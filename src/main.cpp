@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #include <Joystick.h>
-#include <math.h>
+#include "parseCmd.hpp"
 
 Joystick_ Joystick(
     JOYSTICK_DEFAULT_REPORT_ID,
@@ -20,41 +20,84 @@ Joystick_ Joystick(
     false  // steering
 );
 
+static bool g_serialAnnounced = false;
+static bool g_lastSerialConnected = false;
+
+bool isSerialConnected() {
+    return (bool)Serial;
+}
+
+void printJsonLine(const __FlashStringHelper* message) {
+    if (!isSerialConnected()) {
+        return;
+    }
+    Serial.println(message);
+}
+
+void printReadyIfNeeded() {
+    bool connected = isSerialConnected();
+    if (!connected) {
+        g_serialAnnounced = false;
+        g_lastSerialConnected = false;
+        return;
+    }
+
+    if (g_lastSerialConnected && g_serialAnnounced) {
+        return;
+    }
+
+    Serial.println(F(":-]"));
+    Serial.println(F("leo_hid ready"));
+    g_serialAnnounced = true;
+    g_lastSerialConnected = true;
+}
+
 void setup() {
+    Serial.begin(115200);
+
     Joystick.setXAxisRange(-512, 511);
     Joystick.setYAxisRange(-512, 511);
     Joystick.setZAxisRange(-512, 511);
     Joystick.setRxAxisRange(-512, 511);
     Joystick.setRyAxisRange(-512, 511);
     Joystick.begin(false);
+    Joystick.sendState();
 }
 
 void loop() {
-    unsigned long ms = millis();
+    printReadyIfNeeded();
 
-    // Left stick: 3초 주기 원운동
-    float phaseL = (ms % 3000) / 3000.0 * 2.0 * M_PI;
-    Joystick.setXAxis((int)(sin(phaseL) * 511.5));
-    Joystick.setYAxis((int)(cos(phaseL) * 511.5));
+    static char lineBuf[64];
+    static size_t lineLen = 0;
 
-    // Z axis: 4초 주기 좌우 왕복
-    float phaseZ = (ms % 4000) / 4000.0 * 2.0 * M_PI;
-    Joystick.setZAxis((int)(sin(phaseZ) * 511.5));
+    while (Serial.available() > 0) {
+        char ch = (char)Serial.read();
 
-    // Buttons: 1초 주기로 버튼 0~3 순차 push & release
-    // 4초 전체 사이클, 각 버튼이 1초씩 눌림
-    int btnSlot = (ms / 1000) % 4;
-    // 각 1초 구간의 전반 500ms push, 후반 500ms release
-    bool btnPressed = (ms % 1000) < 500;
-    for (int i = 0; i < 4; i++) {
-        Joystick.setButton(i, (i == btnSlot) && btnPressed);
+        if (ch == '\r') {
+            continue;
+        }
+
+        if (ch == '\n') {
+            if (lineLen > 0) {
+                lineBuf[lineLen] = '\0';
+                parseCmd(String(lineBuf));
+                lineLen = 0;
+            }
+            continue;
+        }
+
+        if (lineLen < sizeof(lineBuf) - 1) {
+            lineBuf[lineLen++] = ch;
+        } else {
+            lineLen = 0;
+            printJsonLine(F("{\"result\":\"fail\",\"ms\":\"line too long\"}"));
+        }
     }
 
-    // Right stick: 5초 주기 원운동 (구분을 위해 다른 주기)
-    float phaseR = (ms % 5000) / 5000.0 * 2.0 * M_PI;
-    Joystick.setRxAxis((int)(sin(phaseR) * 511.5));
-    Joystick.setRyAxis((int)(cos(phaseR) * 511.5));
-
-    Joystick.sendState();
-    delay(10);
+    // HID keepalive: 20ms마다 상태 재전송
+    static unsigned long lastSend = 0;
+    if (millis() - lastSend >= 20) {
+        Joystick.sendState();
+        lastSend = millis();
+    }
 }
